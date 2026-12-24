@@ -777,73 +777,88 @@ pub fn render_previews(out_dir: &str) {
     let ph = (h * scale) as isize;
 
     let scenarios: Vec<(&str, Box<dyn Fn(&mut AppState)>)> = vec![
-        ("01_widgets_default", Box::new(|s| {
+        ("widgets-default", Box::new(|s| {
             s.config.view_mode = ViewMode::Widgets;
             s.config.left_widget = LeftWidget::AnalogClock;
             s.config.right_widget = RightWidget::FocusTimer;
             s.config.night_mode = false;
             s.config.accent = AccentTheme::Amber;
+            s.config.opacity = 0.94;
             s.timer_running = true;
             s.timer_remaining_ms = 18 * 60 * 1000 + 42_000;
             s.hover_alpha = 0.0;
         })),
-        ("02_widgets_hover_calendar", Box::new(|s| {
+        ("widgets-calendar-hover", Box::new(|s| {
             s.config.view_mode = ViewMode::Widgets;
             s.config.left_widget = LeftWidget::DigitalClock;
             s.config.right_widget = RightWidget::Calendar;
             s.config.night_mode = false;
             s.config.accent = AccentTheme::Amber;
+            s.config.opacity = 0.94;
             s.hover_alpha = 1.0;
         })),
-        ("03_clock_float_live", Box::new(|s| {
-            s.config.view_mode = ViewMode::Clock;
-            s.config.clock_face = ClockFace::Float;
+        ("timer-standby", Box::new(|s| {
+            s.config.view_mode = ViewMode::Focus;
+            s.config.focus_submode = FocusSubmode::Timer;
             s.config.night_mode = false;
             s.config.accent = AccentTheme::Amber;
+            s.config.opacity = 0.94;
+            s.config.focused_today_secs = 4920;
             s.timer_running = true;
-            s.timer_remaining_ms = 24 * 60 * 1000 + 15_000;
+            s.timer_remaining_ms = 16 * 60 * 1000 + 35_000;
             s.hover_alpha = 0.0;
         })),
-        ("04_clock_digital", Box::new(|s| {
+        ("timer-hover-presets", Box::new(|s| {
+            s.config.view_mode = ViewMode::Focus;
+            s.config.focus_submode = FocusSubmode::Timer;
+            s.config.night_mode = false;
+            s.config.accent = AccentTheme::Amber;
+            s.config.opacity = 0.94;
+            s.config.focused_today_secs = 4920;
+            s.timer_running = true;
+            s.timer_remaining_ms = 16 * 60 * 1000 + 35_000;
+            s.hover_alpha = 1.0;
+        })),
+        ("clock-digital-live", Box::new(|s| {
             s.config.view_mode = ViewMode::Clock;
             s.config.clock_face = ClockFace::Digital;
             s.config.night_mode = false;
             s.config.accent = AccentTheme::Amber;
+            s.config.opacity = 0.94;
+            s.timer_running = true;
+            s.timer_remaining_ms = 24 * 60 * 1000 + 15_000;
             s.hover_alpha = 0.0;
         })),
-        ("05_clock_analog", Box::new(|s| {
+        ("clock-float", Box::new(|s| {
+            s.config.view_mode = ViewMode::Clock;
+            s.config.clock_face = ClockFace::Float;
+            s.config.night_mode = false;
+            s.config.accent = AccentTheme::Amber;
+            s.config.opacity = 0.94;
+            s.hover_alpha = 0.0;
+        })),
+        ("clock-analog", Box::new(|s| {
             s.config.view_mode = ViewMode::Clock;
             s.config.clock_face = ClockFace::Analog;
             s.config.night_mode = false;
             s.config.accent = AccentTheme::Amber;
+            s.config.opacity = 0.94;
             s.hover_alpha = 0.0;
         })),
-        ("06_clock_world", Box::new(|s| {
+        ("clock-world", Box::new(|s| {
             s.config.view_mode = ViewMode::Clock;
             s.config.clock_face = ClockFace::World;
             s.config.night_mode = false;
             s.config.accent = AccentTheme::Amber;
+            s.config.opacity = 0.94;
             s.hover_alpha = 0.0;
         })),
-        ("07_standby_timer_idle", Box::new(|s| {
-            s.config.view_mode = ViewMode::Focus;
-            s.config.focus_submode = FocusSubmode::Timer;
-            s.config.night_mode = false;
-            s.config.accent = AccentTheme::Amber;
-            s.config.focused_today_secs = 4920;
-            s.timer_running = true;
-            s.timer_remaining_ms = 16 * 60 * 1000 + 35_000;
+        ("night-mode", Box::new(|s| {
+            s.config.view_mode = ViewMode::Clock;
+            s.config.clock_face = ClockFace::Solar;
+            s.config.night_mode = true;
+            s.config.opacity = 0.94;
             s.hover_alpha = 0.0;
-        })),
-        ("08_standby_timer_hover", Box::new(|s| {
-            s.config.view_mode = ViewMode::Focus;
-            s.config.focus_submode = FocusSubmode::Timer;
-            s.config.night_mode = false;
-            s.config.accent = AccentTheme::Amber;
-            s.config.focused_today_secs = 4920;
-            s.timer_running = true;
-            s.timer_remaining_ms = 16 * 60 * 1000 + 35_000;
-            s.hover_alpha = 1.0;
         })),
     ];
 

@@ -1,0 +1,6 @@
+# Ensure GitHub Linguist reports 100% pure Rust for this repository
+scripts/** linguist-vendored
+assets/** linguist-documentation
+.github/** linguist-vendored
+*.sh linguist-vendored
+*.plist linguist-vendored
