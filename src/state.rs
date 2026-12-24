@@ -2,7 +2,7 @@ use chrono::{Datelike, Local, Timelike};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
@@ -291,6 +291,9 @@ impl Config {
     }
 
     pub fn save(&self) {
+        if cfg!(test) {
+            return;
+        }
         let Some(p) = Self::path() else {
             return;
         };
@@ -410,9 +413,15 @@ impl AppState {
     }
 
     pub fn tick(&mut self) {
-        let now = Instant::now();
-        let dt_ms = now.duration_since(self.last_tick).as_millis() as u64;
-        self.last_tick = now;
+        self.tick_at(Instant::now());
+    }
+
+    fn tick_at(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last_tick);
+        let dt_ms = elapsed.as_millis() as u64;
+        // Advance last_tick only by the whole milliseconds consumed so sub-millisecond
+        // remainders carry over to the next tick instead of drifting slow.
+        self.last_tick += Duration::from_millis(dt_ms);
 
         // Clamp dt_ms to avoid huge jumps after sleep (still handle reasonable elapsed)
         let dt_clamped = dt_ms.min(5_000);
@@ -722,4 +731,57 @@ pub struct TimeParts {
     pub utc_offset_hours: f64,
     pub iso_week: u32,
     pub ordinal: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_preserves_submillisecond_remainders_without_drift() {
+        let start = Instant::now();
+        let mut state = AppState {
+            config: Config::default(),
+            timer_running: true,
+            timer_total_ms: 25 * 60 * 1000,
+            timer_remaining_ms: 25 * 60 * 1000,
+            timer_finished: false,
+            finish_pulse_phase: 0.0,
+            stopwatch_running: true,
+            stopwatch_elapsed_ms: 0,
+            focus_frac_ms: 0,
+            last_tick: start,
+            last_save: start,
+            is_hovered: false,
+            hover_alpha: 0.0,
+            cursor_x: -1.0,
+            cursor_y: -1.0,
+            hit_targets: Vec::new(),
+            pending_chime: false,
+            pending_resize: false,
+            pending_hide: false,
+        };
+
+        // Simulate 30,000 ticks at 50.5 ms each (1,515,000 ms = 25m 15s total).
+        // With the old as_millis() truncation, 30,000 * 0.5 ms = 15 seconds would be lost.
+        let step = Duration::from_micros(50_500);
+        let mut now = start;
+        let ticks_for_25m = (25 * 60 * 1_000_000u64) / 50_500; // 29,702 ticks = 1,499,951.0 ms
+        for _ in 0..ticks_for_25m {
+            now += step;
+            state.tick_at(now);
+        }
+
+        let expected_ms = (ticks_for_25m * 50_500) / 1_000;
+        assert_eq!(state.stopwatch_elapsed_ms, expected_ms);
+        assert_eq!(state.timer_remaining_ms, 25 * 60 * 1000 - expected_ms);
+        assert!(!state.timer_finished);
+
+        // One more 50.5 ms tick pushes elapsed past 25:00.000
+        now += step;
+        state.tick_at(now);
+        assert!(state.timer_finished);
+        assert_eq!(state.timer_remaining_ms, 0);
+        assert_eq!(state.stopwatch_elapsed_ms, ((ticks_for_25m + 1) * 50_500) / 1_000);
+    }
 }
