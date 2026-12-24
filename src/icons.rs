@@ -109,6 +109,12 @@ pub fn draw_pause(cx: f64, cy: f64, size: f64, color: Rgba) {
     fill_rounded_rect(cx + gap, cy - bh * 0.5, bw, bh, bw * 0.45, color);
 }
 
+/// Pure vector Stop icon (rounded square, matching Apple iOS StandBy alarm Stop)
+pub fn draw_stop(cx: f64, cy: f64, size: f64, color: Rgba) {
+    let side = size * 0.76;
+    fill_rounded_rect(cx - side * 0.5, cy - side * 0.5, side, side, side * 0.22, color);
+}
+
 /// Pure vector Reset circular arrow (SF Symbols arrow.counterclockwise style)
 #[allow(dead_code)]
 pub fn draw_reset(cx: f64, cy: f64, size: f64, color: Rgba) {

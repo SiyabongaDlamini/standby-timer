@@ -1,12 +1,12 @@
 use crate::render::render_standby;
-use crate::state::{Action, AppState, FocusSubmode, SizePreset, ViewMode};
+use crate::state::{Action, AlarmTone, AppState, FocusSubmode, SizePreset, ViewMode};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameVibrantDark, NSApplication,
-    NSApplicationActivationPolicy,
-    NSColor, NSEvent, NSMenu, NSMenuItem, NSPanel, NSScreen, NSSound, NSStatusBar, NSStatusItem,
+    NSApplicationActivationPolicy, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSEvent, NSMenu, NSMenuItem, NSPanel, NSScreen, NSSound, NSStatusBar, NSStatusItem,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
     NSWindowStyleMask,
@@ -89,6 +89,9 @@ pub struct StandByViewIvars {
     state: RefCell<AppState>,
     drag: RefCell<DragState>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
+    alarm_sound: RefCell<Option<Retained<NSSound>>>,
+    alarm_sound_tone: RefCell<Option<AlarmTone>>,
+    preview_sound: RefCell<Option<Retained<NSSound>>>,
 }
 
 define_class!(
@@ -311,9 +314,11 @@ define_class!(
 
             let action = match key_code {
                 49 => {
-                    // Space: toggle active timer/stopwatch
+                    // Space: stop ringing alarm, or toggle active timer/stopwatch
                     let st = self.ivars().state.borrow();
-                    if st.config.view_mode == ViewMode::Focus && st.config.focus_submode == FocusSubmode::Stopwatch {
+                    if st.timer_finished {
+                        Some(Action::TimerToggle)
+                    } else if st.config.view_mode == ViewMode::Focus && st.config.focus_submode == FocusSubmode::Stopwatch {
                         Some(Action::StopwatchToggle)
                     } else if st.config.view_mode == ViewMode::Widgets && st.config.right_widget == crate::state::RightWidget::Stopwatch {
                         Some(Action::StopwatchToggle)
@@ -321,7 +326,14 @@ define_class!(
                         Some(Action::TimerToggle)
                     }
                 }
-                53 => Some(Action::HideWindow), // Escape
+                53 => {
+                    // Escape: stop ringing alarm if active, otherwise hide window
+                    if self.ivars().state.borrow().timer_finished {
+                        Some(Action::TimerReset)
+                    } else {
+                        Some(Action::HideWindow)
+                    }
+                }
                 123 => Some(Action::SetView(self.ivars().state.borrow().config.view_mode.prev())), // Left
                 124 => Some(Action::SetView(self.ivars().state.borrow().config.view_mode.next())), // Right
                 125 | 126 => {
@@ -386,21 +398,8 @@ define_class!(
 
         #[unsafe(method(onTick:))]
         fn on_tick(&self, _timer: &NSTimer) {
-            let play_chime = {
-                let mut st = self.ivars().state.borrow_mut();
-                st.tick();
-                let chime = st.pending_chime;
-                st.pending_chime = false;
-                chime
-            };
-
-            if play_chime {
-                let name = NSString::from_str("Glass");
-                if let Some(sound) = NSSound::soundNamed(&name) {
-                    sound.play();
-                }
-            }
-
+            self.ivars().state.borrow_mut().tick();
+            self.sync_alarm_sound();
             self.apply_pending_window_ops();
             self.setNeedsDisplay(true);
         }
@@ -413,6 +412,9 @@ impl StandByView {
             state: RefCell::new(state),
             drag: RefCell::new(DragState::default()),
             tracking_area: RefCell::new(None),
+            alarm_sound: RefCell::new(None),
+            alarm_sound_tone: RefCell::new(None),
+            preview_sound: RefCell::new(None),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setAutoresizingMask(
@@ -422,8 +424,100 @@ impl StandByView {
         view
     }
 
+    /// Loads an authentic Apple iPhone/macOS alarm tone from macOS ToneLibrary via AppKit NSSound,
+    /// falling back gracefully to system Glass if ToneLibrary paths are unavailable.
+    fn load_tone_sound(tone: AlarmTone, loops: bool) -> Option<Retained<NSSound>> {
+        for path in tone.candidate_paths() {
+            if std::path::Path::new(path).exists() {
+                let ns_path = NSString::from_str(path);
+                if let Some(sound) =
+                    NSSound::initWithContentsOfFile_byReference(NSSound::alloc(), &ns_path, true)
+                {
+                    sound.setLoops(loops);
+                    return Some(sound);
+                }
+            }
+        }
+        let fallback = NSString::from_str("Glass");
+        let sound = NSSound::soundNamed(&fallback)?;
+        sound.setLoops(loops);
+        Some(sound)
+    }
+
+    pub fn stop_alarm_sound(&self) {
+        if let Some(sound) = self.ivars().alarm_sound.borrow_mut().take() {
+            sound.stop();
+        }
+        *self.ivars().alarm_sound_tone.borrow_mut() = None;
+        if let Some(preview) = self.ivars().preview_sound.borrow_mut().take() {
+            preview.stop();
+        }
+    }
+
+    pub fn preview_alarm_tone(&self, tone: AlarmTone) {
+        // Stop any previous preview
+        if let Some(old) = self.ivars().preview_sound.borrow_mut().take() {
+            old.stop();
+        }
+        // Only play a one-shot preview if the main alarm isn't already actively ringing
+        let (ringing, sound_on) = {
+            let st = self.ivars().state.borrow();
+            (st.is_alarm_ringing(), st.config.sound_enabled)
+        };
+        if !ringing && sound_on {
+            if let Some(sound) = Self::load_tone_sound(tone, false) {
+                sound.play();
+                *self.ivars().preview_sound.borrow_mut() = Some(sound);
+            }
+        }
+    }
+
+    /// Keeps AppKit NSSound continuously looping while the timer is finished & unmuted,
+    /// and silences it immediately when stopped, reset, or muted.
+    pub fn sync_alarm_sound(&self) {
+        let (should_ring, tone) = {
+            let st = self.ivars().state.borrow();
+            (st.is_alarm_ringing(), st.config.alarm_tone)
+        };
+
+        if should_ring {
+            // Stop any one-shot preview so it never overlaps the real alarm
+            if let Some(preview) = self.ivars().preview_sound.borrow_mut().take() {
+                preview.stop();
+            }
+
+            let mut current = self.ivars().alarm_sound.borrow_mut();
+            let mut current_tone = self.ivars().alarm_sound_tone.borrow_mut();
+            let need_reload = current.is_none() || *current_tone != Some(tone);
+
+            if need_reload {
+                if let Some(old) = current.take() {
+                    old.stop();
+                }
+                if let Some(sound) = Self::load_tone_sound(tone, true) {
+                    sound.play();
+                    *current = Some(sound);
+                    *current_tone = Some(tone);
+                }
+            } else if let Some(ref sound) = *current {
+                // Safety net in case a codec or OS audio interruption stops looping
+                if !sound.isPlaying() {
+                    sound.setCurrentTime(0.0);
+                    sound.play();
+                }
+            }
+        } else {
+            let mut current = self.ivars().alarm_sound.borrow_mut();
+            if let Some(sound) = current.take() {
+                sound.stop();
+            }
+            *self.ivars().alarm_sound_tone.borrow_mut() = None;
+        }
+    }
+
     pub fn perform_action(&self, action: Action) {
         self.ivars().state.borrow_mut().apply_action(action);
+        self.sync_alarm_sound();
         self.apply_pending_window_ops();
         self.setNeedsDisplay(true);
     }
@@ -476,7 +570,7 @@ impl StandByView {
     }
 
     fn apply_pending_window_ops(&self) {
-        let (resize_to, should_hide) = {
+        let (resize_to, should_show, should_hide) = {
             let mut st = self.ivars().state.borrow_mut();
             let r = if st.pending_resize {
                 st.pending_resize = false;
@@ -484,9 +578,11 @@ impl StandByView {
             } else {
                 None
             };
+            let s = st.pending_show;
+            st.pending_show = false;
             let h = st.pending_hide;
             st.pending_hide = false;
-            (r, h)
+            (r, s, h)
         };
 
         if let Some((nw, nh)) = resize_to {
@@ -517,6 +613,12 @@ impl StandByView {
             }
         }
 
+        if should_show {
+            if let Some(win) = self.window() {
+                win.orderFrontRegardless();
+            }
+        }
+
         if should_hide {
             if let Some(win) = self.window() {
                 win.orderOut(None);
@@ -541,6 +643,7 @@ impl StandByView {
 pub struct MenuHandlerIvars {
     panel: Retained<StandByPanel>,
     view: Retained<StandByView>,
+    tone_items: RefCell<Vec<(AlarmTone, Retained<NSMenuItem>)>>,
 }
 
 define_class!(
@@ -611,8 +714,34 @@ define_class!(
             self.ivars().view.reset_position_top_right(mtm);
         }
 
+        #[unsafe(method(selectToneRadial:))]
+        fn select_tone_radial(&self, _sender: Option<&AnyObject>) {
+            self.select_tone(AlarmTone::Radial);
+        }
+
+        #[unsafe(method(selectToneRadar:))]
+        fn select_tone_radar(&self, _sender: Option<&AnyObject>) {
+            self.select_tone(AlarmTone::Radar);
+        }
+
+        #[unsafe(method(selectToneReflection:))]
+        fn select_tone_reflection(&self, _sender: Option<&AnyObject>) {
+            self.select_tone(AlarmTone::Reflection);
+        }
+
+        #[unsafe(method(selectToneAlarm:))]
+        fn select_tone_alarm(&self, _sender: Option<&AnyObject>) {
+            self.select_tone(AlarmTone::Alarm);
+        }
+
+        #[unsafe(method(selectToneBeacon:))]
+        fn select_tone_beacon(&self, _sender: Option<&AnyObject>) {
+            self.select_tone(AlarmTone::Beacon);
+        }
+
         #[unsafe(method(quitApp:))]
         fn quit_app(&self, _sender: Option<&AnyObject>) {
+            self.ivars().view.stop_alarm_sound();
             let mtm = MainThreadMarker::from(self);
             let app = NSApplication::sharedApplication(mtm);
             app.terminate(None);
@@ -622,8 +751,34 @@ define_class!(
 
 impl MenuHandler {
     fn new(mtm: MainThreadMarker, panel: Retained<StandByPanel>, view: Retained<StandByView>) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(MenuHandlerIvars { panel, view });
+        let this = mtm.alloc::<Self>().set_ivars(MenuHandlerIvars {
+            panel,
+            view,
+            tone_items: RefCell::new(Vec::new()),
+        });
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn set_tone_items(&self, items: Vec<(AlarmTone, Retained<NSMenuItem>)>) {
+        *self.ivars().tone_items.borrow_mut() = items;
+        self.refresh_tone_checkmarks();
+    }
+
+    fn refresh_tone_checkmarks(&self) {
+        let active = self.ivars().view.ivars().state.borrow().config.alarm_tone;
+        for (tone, item) in self.ivars().tone_items.borrow().iter() {
+            item.setState(if *tone == active {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
+    }
+
+    fn select_tone(&self, tone: AlarmTone) {
+        self.ivars().view.perform_action(Action::SetAlarmTone(tone));
+        self.refresh_tone_checkmarks();
+        self.ivars().view.preview_alarm_tone(tone);
     }
 }
 
@@ -729,7 +884,45 @@ pub fn run_app() {
     add_menu_item(mtm, &menu, "Clock Faces", sel!(showClock:), &handler);
     add_menu_item(mtm, &menu, "Focus Timer", sel!(showFocus:), &handler);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_menu_item(mtm, &menu, "Start / Pause Timer", sel!(toggleTimer:), &handler);
+    add_menu_item(mtm, &menu, "Start / Pause / Stop Timer", sel!(toggleTimer:), &handler);
+
+    // Native Apple ToneLibrary alarm sound submenu
+    let tone_menu = NSMenu::new(mtm);
+    let tone_specs = [
+        (AlarmTone::Radial, sel!(selectToneRadial:)),
+        (AlarmTone::Radar, sel!(selectToneRadar:)),
+        (AlarmTone::Reflection, sel!(selectToneReflection:)),
+        (AlarmTone::Alarm, sel!(selectToneAlarm:)),
+        (AlarmTone::Beacon, sel!(selectToneBeacon:)),
+    ];
+    let mut tone_items = Vec::with_capacity(tone_specs.len());
+    for (tone, action_sel) in tone_specs {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc::<NSMenuItem>(),
+                &NSString::from_str(tone.label()),
+                Some(action_sel),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe {
+            item.setTarget(Some(&handler));
+        }
+        tone_menu.addItem(&item);
+        tone_items.push((tone, item));
+    }
+    handler.set_tone_items(tone_items);
+    let tone_parent = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc::<NSMenuItem>(),
+            &NSString::from_str("Alarm Sound"),
+            None,
+            &NSString::from_str(""),
+        )
+    };
+    tone_parent.setSubmenu(Some(&tone_menu));
+    menu.addItem(&tone_parent);
+
     add_menu_item(mtm, &menu, "Toggle Night Mode", sel!(toggleNightMode:), &handler);
     add_menu_item(mtm, &menu, "Cycle Glass Opacity", sel!(cycleOpacity:), &handler);
     add_menu_item(mtm, &menu, "Cycle Widget Size", sel!(cycleSize:), &handler);

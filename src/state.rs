@@ -215,6 +215,71 @@ impl SizePreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlarmTone {
+    Radial,
+    Radar,
+    Reflection,
+    Alarm,
+    Beacon,
+}
+
+impl Default for AlarmTone {
+    fn default() -> Self {
+        AlarmTone::Radial
+    }
+}
+
+impl AlarmTone {
+    pub fn label(self) -> &'static str {
+        match self {
+            AlarmTone::Radial => "Radial (iOS StandBy)",
+            AlarmTone::Radar => "Radar (Classic iPhone)",
+            AlarmTone::Reflection => "Reflection",
+            AlarmTone::Alarm => "Alarm",
+            AlarmTone::Beacon => "Beacon",
+        }
+    }
+
+    pub fn candidate_paths(self) -> Vec<&'static str> {
+        let primary: &[&'static str] = match self {
+            AlarmTone::Radial => &[
+                "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/Ringtones/Radial-EncoreInfinitum.m4r",
+            ],
+            AlarmTone::Radar => &[
+                "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/Ringtones/Radar.m4r",
+            ],
+            AlarmTone::Reflection => &[
+                "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/Ringtones/Reflection-EncoreInfinitum.m4r",
+                "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/Ringtones/Reflection.m4r",
+            ],
+            AlarmTone::Alarm => &[
+                "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/Ringtones/Alarm.m4r",
+            ],
+            AlarmTone::Beacon => &[
+                "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/Ringtones/Beacon.m4r",
+            ],
+        };
+        let fallbacks = [
+            "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/Ringtones/Radial-EncoreInfinitum.m4r",
+            "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/Ringtones/Radar.m4r",
+            "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/Ringtones/Alarm.m4r",
+        ];
+        let mut paths = Vec::with_capacity(primary.len() + fallbacks.len());
+        for &p in primary {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        for &p in &fallbacks {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        paths
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub view_mode: ViewMode,
@@ -228,6 +293,8 @@ pub struct Config {
     pub opacity: f64,
     pub size_preset: SizePreset,
     pub sound_enabled: bool,
+    #[serde(default)]
+    pub alarm_tone: AlarmTone,
     pub timer_duration_secs: u64,
     pub focused_today_secs: u64,
     pub focused_date: String,
@@ -250,6 +317,7 @@ impl Default for Config {
             opacity: 0.84,
             size_preset: SizePreset::Standard,
             sound_enabled: true,
+            alarm_tone: AlarmTone::default(),
             timer_duration_secs: 25 * 60,
             focused_today_secs: 0,
             focused_date: today,
@@ -319,6 +387,7 @@ pub enum Action {
     Toggle24h,
     CycleSize,
     ToggleSound,
+    SetAlarmTone(AlarmTone),
     HideWindow,
     SetFocusSubmode(FocusSubmode),
     TimerToggle,
@@ -379,7 +448,7 @@ pub struct AppState {
     pub cursor_x: f64,
     pub cursor_y: f64,
     pub hit_targets: Vec<HitTarget>,
-    pub pending_chime: bool,
+    pub pending_show: bool,
     pub pending_resize: bool,
     pub pending_hide: bool,
 }
@@ -406,7 +475,7 @@ impl AppState {
             cursor_x: -1.0,
             cursor_y: -1.0,
             hit_targets: Vec::with_capacity(32),
-            pending_chime: false,
+            pending_show: false,
             pending_resize: false,
             pending_hide: false,
         }
@@ -451,10 +520,22 @@ impl AppState {
                 self.timer_running = false;
                 self.timer_finished = true;
                 self.finish_pulse_phase = 0.0;
-                if self.config.sound_enabled {
-                    self.pending_chime = true;
-                }
+                self.pending_show = true;
                 self.config.save();
+                // Surface the timer view so the Stop button is immediately visible
+                match self.config.view_mode {
+                    ViewMode::Clock => {
+                        self.config.view_mode = ViewMode::Focus;
+                        self.config.focus_submode = FocusSubmode::Timer;
+                    }
+                    ViewMode::Widgets if self.config.right_widget != RightWidget::FocusTimer => {
+                        self.config.right_widget = RightWidget::FocusTimer;
+                    }
+                    ViewMode::Focus if self.config.focus_submode != FocusSubmode::Timer => {
+                        self.config.focus_submode = FocusSubmode::Timer;
+                    }
+                    _ => {}
+                }
             } else {
                 self.timer_remaining_ms -= dt_ms;
             }
@@ -515,15 +596,20 @@ impl AppState {
                 self.pending_resize = true;
             }
             Action::ToggleSound => self.config.sound_enabled = !self.config.sound_enabled,
+            Action::SetAlarmTone(tone) => self.config.alarm_tone = tone,
             Action::HideWindow => {
                 self.pending_hide = true;
                 should_save = false;
             }
             Action::SetFocusSubmode(m) => self.config.focus_submode = m,
             Action::TimerToggle => {
-                if self.timer_finished || self.timer_remaining_ms == 0 {
-                    self.timer_remaining_ms = self.timer_total_ms;
+                if self.timer_finished {
+                    // Stop the ringing alarm and reset ready for next run
                     self.timer_finished = false;
+                    self.timer_running = false;
+                    self.timer_remaining_ms = self.timer_total_ms;
+                } else if self.timer_remaining_ms == 0 {
+                    self.timer_remaining_ms = self.timer_total_ms;
                     self.timer_running = true;
                 } else {
                     self.timer_running = !self.timer_running;
@@ -627,6 +713,10 @@ impl AppState {
         } else {
             "0M".to_string()
         }
+    }
+
+    pub fn is_alarm_ringing(&self) -> bool {
+        self.timer_finished && self.config.sound_enabled
     }
 
     pub fn has_live_activity(&self) -> bool {
@@ -757,7 +847,7 @@ mod tests {
             cursor_x: -1.0,
             cursor_y: -1.0,
             hit_targets: Vec::new(),
-            pending_chime: false,
+            pending_show: false,
             pending_resize: false,
             pending_hide: false,
         };
@@ -781,7 +871,31 @@ mod tests {
         now += step;
         state.tick_at(now);
         assert!(state.timer_finished);
+        assert!(state.is_alarm_ringing());
+        assert!(state.pending_show);
         assert_eq!(state.timer_remaining_ms, 0);
         assert_eq!(state.stopwatch_elapsed_ms, ((ticks_for_25m + 1) * 50_500) / 1_000);
+
+        // Clicking Stop / TimerToggle stops the alarm and resets without restarting
+        state.apply_action(Action::TimerToggle);
+        assert!(!state.timer_finished);
+        assert!(!state.is_alarm_ringing());
+        assert!(!state.timer_running);
+        assert_eq!(state.timer_remaining_ms, 25 * 60 * 1000);
+    }
+
+    #[test]
+    fn alarm_tones_have_labels_and_candidate_paths() {
+        let all = [
+            AlarmTone::Radial,
+            AlarmTone::Radar,
+            AlarmTone::Reflection,
+            AlarmTone::Alarm,
+            AlarmTone::Beacon,
+        ];
+        for tone in all {
+            assert!(!tone.label().is_empty());
+            assert!(!tone.candidate_paths().is_empty());
+        }
     }
 }

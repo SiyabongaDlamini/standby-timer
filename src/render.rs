@@ -453,7 +453,9 @@ fn draw_standby_timer_widget(state: &mut AppState, theme: &Theme, rect: Rect, sc
     );
     stroke_circle(p_cx, btn_y, btn_r - 1.2 * scale, 2.2 * scale, timer_col.with_alpha(0.20));
     stroke_progress_arc(p_cx, btn_y, btn_r - 1.2 * scale, state.timer_progress(), 2.2 * scale, timer_col);
-    if state.timer_running {
+    if state.timer_finished {
+        draw_stop(p_cx, btn_y, 13.0 * scale, timer_col);
+    } else if state.timer_running {
         draw_pause(p_cx, btn_y, 13.0 * scale, timer_col);
     } else {
         draw_play(p_cx, btn_y, 13.0 * scale, timer_col);
@@ -1044,7 +1046,9 @@ fn render_standby_timer_view(
     if prog > 0.002 {
         stroke_progress_arc(pause_cx, btn_cy, btn_r - 1.5 * scale, prog, 2.8 * scale, timer_col);
     }
-    if running {
+    if is_timer && state.timer_finished {
+        draw_stop(pause_cx, btn_cy, 17.0 * scale, timer_col);
+    } else if running {
         draw_pause(pause_cx, btn_cy, 17.0 * scale, timer_col);
     } else {
         draw_play(pause_cx, btn_cy, 17.0 * scale, timer_col);
@@ -1197,30 +1201,46 @@ fn render_live_activity_pill(state: &mut AppState, theme: &Theme, width: f64, sc
     let px = (width - pw) * 0.5;
     let py = 11.0 * scale;
 
+    let accent = if state.timer_finished && !theme.night_mode {
+        let pulse = 0.55 + 0.45 * state.finish_pulse_phase.sin();
+        theme.danger_red.with_alpha(pulse)
+    } else {
+        theme.accent
+    };
+
     fill_rounded_rect(px, py, pw, ph, ph * 0.5, Rgba::new(0.0, 0.0, 0.0, 0.85));
-    stroke_rounded_rect(px, py, pw, ph, ph * 0.5, 0.75, theme.accent.with_alpha(0.42));
+    stroke_rounded_rect(px, py, pw, ph, ph * 0.5, 0.75, accent.with_alpha(0.48));
 
     let ring_r = 5.8 * scale;
     let rcx = px + 14.0 * scale;
     let rcy = py + ph * 0.5;
     stroke_circle(rcx, rcy, ring_r, 1.8 * scale, theme.ring_track);
-    stroke_progress_arc(rcx, rcy, ring_r, state.live_activity_progress(), 1.8 * scale, theme.accent);
+    stroke_progress_arc(rcx, rcy, ring_r, state.live_activity_progress(), 1.8 * scale, accent);
 
     let font = apple_font(11.0 * scale, Weight::Semibold, FontDesign::Tabular);
+    let label = if state.timer_finished {
+        "STOP".to_string()
+    } else {
+        state.live_activity_text()
+    };
     draw_text_centered_at(
-        &state.live_activity_text(),
+        &label,
         px + 46.0 * scale,
         rcy,
         46.0 * scale,
         &font,
-        theme.accent,
+        accent,
         0.2,
         None,
     );
 
     state.hit_targets.push(HitTarget {
         rect: Rect::new(px, py, pw, ph),
-        action: Action::JumpToFocus,
+        action: if state.timer_finished {
+            Action::TimerReset
+        } else {
+            Action::JumpToFocus
+        },
     });
 }
 
